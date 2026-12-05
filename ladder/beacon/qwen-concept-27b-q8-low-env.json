@@ -1,0 +1,17 @@
+{
+ "gpu": "NVIDIA A100 80GB PCIe, 595.112.07",
+ "inference_server": "llama.cpp llama-server",
+ "llama_cpp_tag": "b10380",
+ "llama_cpp_commit": "0b1bad14ff204627636aeb1de22ddcd5acb859d4",
+ "model_repo": "ConceptCountry/qwen-concept-27b",
+ "model_file": "gguf/qwen-concept-27b-Q8_0.gguf",
+ "model_sha256": "67a13b54251278cb30f841d41fe16288cabd9e58fe05ab7b5e9288171f712dec",
+ "ctx": 65536,
+ "pod": "RunPod 6zjvt82bnissj4, NVIDIA A100 80GB PCIe secure (EU-RO-1), no network volume; source-built llama-server b10380 (sm_80); rerun of the A40 pair under cst-b1v6 option C",
+ "reasoning_effort": "low (community-standard per Willison 2026-08-16; owner rule: low = primary record for 3.8-class)",
+ "subject_payload_extra": {
+  "chat_template_kwargs": {
+   "reasoning_effort": "low"
+  }
+ }
+}
