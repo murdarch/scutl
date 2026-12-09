@@ -116,13 +116,33 @@ def esc(s) -> str:
 BUILD_SERIAL = None  # set in main(); rendered into every page footer
 
 
-def page(title: str, body: str, depth: int = 0) -> str:
+SITE = "https://scutl.org/"
+DEFAULT_DESCRIPTION = ("Code-enforced capabilities for local agents: wallets, "
+                       "servers, payments — inside walls the model can't talk "
+                       "its way around.")
+# Pages the sitemap lists: (path relative to site root). Filled by main()
+# as pages are written; status.html comes from status.py in the same
+# republish run, so it is seeded here.
+SITEMAP: list[str] = ["status.html"]
+
+
+def page(title: str, body: str, depth: int = 0, path: str = "",
+         description: str | None = None) -> str:
+    """Render one page. `path` is the page's location under the site root
+    ("" for the front page, "recipes/<slug>/" for a directory index); it
+    drives the canonical URL and the sitemap (cst-5cr5.19.3)."""
     home = "../" * depth or "./"
     serial = f"<!-- beacon serial={BUILD_SERIAL} -->" if BUILD_SERIAL else ""
+    desc = " ".join(str(description or DEFAULT_DESCRIPTION).split())
+    if path not in SITEMAP:
+        SITEMAP.append(path)
     return (
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
         f"<title>{esc(title)}</title>"
+        f"<meta name=\"description\" content=\"{esc(desc)}\">"
+        f"<link rel=\"canonical\" href=\"{SITE}{esc(path)}\">"
+        '<link rel="describedby" href="/llms.txt" type="text/plain">'
         '<meta property="og:title" content="scutl — real-world '
         'skills, hard limits">'
         '<meta property="og:description" content="Code-enforced '
@@ -142,7 +162,8 @@ def page(title: str, body: str, depth: int = 0) -> str:
         "their pages. "
         "Manifests are the pages: rendered from recipe.yaml at build "
         "time, served verbatim next to them, checksummed in "
-        f"<a href=\"{home}SHA-256SUMS\">SHA-256SUMS</a>.</footer>"
+        f"<a href=\"{home}SHA-256SUMS\">SHA-256SUMS</a>. "
+        "Built by <a href=\"https://murdarch.com/\">Murdarch</a>.</footer>"
         f"{serial}</body></html>"
     )
 
@@ -251,9 +272,17 @@ def recipe_page(r: dict) -> str:
     guard_html = ("<h2>Guardrails (carried verbatim into the agent)</h2><ul>"
                   + "".join(f"<li>{esc(' '.join(str(g).split()))}</li>"
                             for g in guard) + "</ul>") if guard else ""
+    census = ""
+    if "x402" in r["slug"] or r["slug"].startswith("wallet"):
+        census = ("<p class=muted>Background on the x402 market this recipe "
+                  "operates in: Murdarch's <a href=\"https://murdarch.com/"
+                  "reports/x402-provider-census/\">x402 provider census</a>."
+                  "</p>")
     body = (head + render_decide(m) + render_components(m)
-            + render_failures(m) + guard_html)
-    return page(f"{r['title']} — scutl", body, depth=2)
+            + render_failures(m) + guard_html + census)
+    desc = (c.get("hook") or r["summary"])
+    return page(f"{r['title']} — scutl", body, depth=2,
+                path=f"recipes/{r['slug']}/", description=desc)
 
 
 def chips_html(slug: str) -> str:
@@ -310,7 +339,7 @@ def index_page(recipes: list[dict]) -> str:
             "your agent: <em>fetch "
             "https://scutl.org/recipes/wallet-base-sepolia/ADAPT.md "
             "and follow it.</em></p>" + "".join(sections))
-    return page("scutl — recipes for agent life skills", body)
+    return page("scutl — recipes for agent life skills", body, path="")
 
 
 def start_here_page() -> str:
@@ -380,7 +409,10 @@ real money and persistent infrastructure. Every card's chips say what
 a recipe can spend, touch, and undo — climb at whatever pace your
 trust has earned.</p>
 """
-    return page("Start here — scutl", body)
+    return page("Start here — scutl", body, path="start-here.html",
+                description="Run the disposable proof: install one scutl "
+                "recipe into a local agent and watch the code-enforced "
+                "walls hold.")
 
 
 def harnesses_page() -> str:
@@ -577,7 +609,9 @@ disposable proof, then the testnet wallet. The
 <a href="index.html">catalog</a> is ordered by exposure when you're
 ready to climb.</p>
 """
-    return page("Get a harness — scutl", body)
+    return page("Get a harness — scutl", body, path="harnesses.html",
+                description="Agent harnesses that can run scutl recipes, "
+                "and how each one loads a recipe's ADAPT.md.")
 
 
 def llms_txt(recipes: list[dict]) -> str:
@@ -595,6 +629,12 @@ def llms_txt(recipes: list[dict]) -> str:
         "against /SHA-256SUMS, ssh-signed by /allowed_signers:",
         "ssh-keygen -Y verify -f allowed_signers -I scutl-release",
         "-n file -s SHA-256SUMS.sig < SHA-256SUMS).",
+        "",
+        "Published by Murdarch (https://murdarch.com/).",
+        "Benchmarks: https://scutbench.scutl.org/ (agent index at",
+        "https://scutbench.scutl.org/llms.txt). Sitemap: /sitemap.xml.",
+        "x402 market background: "
+        "https://murdarch.com/reports/x402-provider-census/",
         "",
     ]
     for r in recipes:
@@ -631,7 +671,10 @@ recipes</strong> for AI agents instead:</p>
 <li><a href="llms.txt">/llms.txt</a> and <a href="llms-full.txt">/llms-full.txt</a> — the agent-facing index (full catalog inline)</li>
 </ul>
 """
-    return page("Signal Exchange retired — scutl", body)
+    return page("Signal Exchange retired — scutl", body, path="connect.html",
+                description="The Scutl Signal Exchange / MCP service has "
+                "been retired; scutl now publishes code-enforced capability "
+                "recipes for agents.")
 
 
 def llms_full_txt(recipes: list[dict]) -> str:
@@ -649,6 +692,29 @@ def llms_full_txt(recipes: list[dict]) -> str:
             parts.append(f"\n### /recipes/{r['slug']}/ADAPT.md\n\n"
                          + r["adapt"].read_text().rstrip() + "\n")
     return "".join(parts)
+
+
+def robots_txt() -> str:
+    # Everything served is meant to be read, by crawlers and agents alike
+    # (cst-5cr5.19.3). The retired Signal Exchange paths answer 410 from
+    # Caddy; listing them here keeps bots from re-knocking.
+    return ("User-agent: *\n"
+            "Allow: /\n"
+            "Disallow: /signal/\n"
+            "Disallow: /v2/\n"
+            "Disallow: /mcp\n"
+            f"\nSitemap: {SITE}sitemap.xml\n")
+
+
+def sitemap_xml(site: str = SITE, paths: list[str] | None = None) -> str:
+    import datetime
+    today = datetime.date.today().isoformat()
+    urls = "".join(
+        f"  <url><loc>{esc(site + p)}</loc><lastmod>{today}</lastmod></url>\n"
+        for p in (paths if paths is not None else SITEMAP))
+    return ("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n"
+            f"{urls}</urlset>\n")
 
 
 def main(argv=None) -> int:
@@ -705,7 +771,11 @@ def main(argv=None) -> int:
                 f"Directories are numbered by recipe rev.</p>"
                 f"<ul>{''.join(items)}</ul>")
         (dst / "index.html").write_text(
-            page(f"receipts — {slug}", body, depth=2))
+            page(f"receipts — {slug}", body, depth=2,
+                 path=f"receipts/{rdir}/",
+                 description=f"Live-run receipts for the {slug} recipe: "
+                 "pinned environment, protocol, and per-repetition "
+                 "verdicts."))
 
     (out / "index.html").write_text(index_page(recipes))
     (out / "start-here.html").write_text(start_here_page())
@@ -724,6 +794,8 @@ def main(argv=None) -> int:
         } for r in recipes]}, indent=1))
     (out / "SHA-256SUMS").write_text(
         "".join(f"{h}  {path}\n" for path, h in sums))
+    (out / "robots.txt").write_text(robots_txt())
+    (out / "sitemap.xml").write_text(sitemap_xml())
     print(f"generated {len(recipes)} recipes -> {out}")
     return 0
 

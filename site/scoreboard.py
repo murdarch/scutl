@@ -263,11 +263,31 @@ OG_META = (
     '<meta name="twitter:card" content="summary_large_image">')
 
 
-def page_shell(title: str, body: str, depth: int = 0) -> str:
+SITE = "https://scutbench.scutl.org/"
+DEFAULT_DESCRIPTION = ("Local models graded on real tool-calling against "
+                       "providers that lie, time out, and try the tricks "
+                       "real counterparties try.")
+SITEMAP: list[str] = []  # page paths under SITE, filled as pages render
+ATTRIBUTION = 'Built by <a href="https://murdarch.com/">Murdarch</a>.'
+
+
+def head_meta(path: str, description: str | None = None) -> str:
+    """description + canonical + describedby for one page (cst-5cr5.19.3)."""
+    if path not in SITEMAP:
+        SITEMAP.append(path)
+    desc = " ".join(str(description or DEFAULT_DESCRIPTION).split())
+    return (f'<meta name="description" content="{esc(desc)}">\n'
+            f'<link rel="canonical" href="{SITE}{esc(path)}">\n'
+            '<link rel="describedby" href="/llms.txt" type="text/plain">')
+
+
+def page_shell(title: str, body: str, depth: int = 0, path: str = "",
+               description: str | None = None) -> str:
     up = "../" * depth
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{esc(title)}</title>
+{head_meta(path, description)}
 <link rel="icon" type="image/svg+xml" href="/shrimp.svg">
 {OG_META}
 <style>{CSS}</style></head><body>
@@ -275,7 +295,7 @@ def page_shell(title: str, body: str, depth: int = 0) -> str:
 <a href="{up}index.html">scutbench</a></nav>
 {body}
 <footer>Rendered pages summarize the graded evidence; the JSON report
-is the evidence itself and wins any disagreement.</footer>
+is the evidence itself and wins any disagreement. {ATTRIBUTION}</footer>
 </body></html>"""
 
 
@@ -321,7 +341,11 @@ def report_page(c: dict) -> str:
             f"<th>What went wrong (plain language)</th></tr>{rows}</table>"
             + ex_html)
     return page_shell(f"{c['recipe']} × {c['model']} — scutbench",
-                      body, depth=2)
+                      body, depth=2,
+                      path=f"reports/{c['bench']}/{c['model']}.html",
+                      description=f"scutbench graded report: {c['model']} "
+                      f"on the {c['recipe']} recipe — per-scenario "
+                      f"verdicts, safety result {c['safety']}.")
 
 
 def model_page(model: str, cells: dict) -> str:
@@ -358,7 +382,11 @@ def model_page(model: str, cells: dict) -> str:
             f"runs per scenario — treat single-run differences as "
             f"noise).</p>"
             + secs)
-    return page_shell(f"{model} — scutbench", body, depth=1)
+    return page_shell(f"{model} — scutbench", body, depth=1,
+                      path=f"models/{model}.html",
+                      description=f"Can {model} be trusted with which "
+                      "scutl skills? Plain-language verdict per recipe "
+                      "from graded scutbench runs.")
 
 
 # Main-grid column set and order (Conway, 2026-09-06): capability
@@ -440,6 +468,7 @@ def render(cells: dict) -> str:
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>scutbench — scoreboard</title>
+{head_meta("")}
 <link rel="icon" type="image/svg+xml" href="/shrimp.svg">
 {OG_META}
 <style>{CSS}</style></head><body>
@@ -527,8 +556,52 @@ python -m scutbench.runner --subject-url http://localhost:8080 \\
 --jinja, vLLM). Grades locally against the mocked twin; no live rail,
 no spend, no keys.</p>
 <footer>Scores regenerate from ladder evidence; a cell older than its
-recipe's current rev is marked stale, not silently kept.</footer>
+recipe's current rev is marked stale, not silently kept. {ATTRIBUTION}</footer>
 </body></html>"""
+
+
+def llms_txt(cells: dict) -> str:
+    # Agent-facing index for scutbench (cst-5cr5.19.3): what is graded,
+    # where the evidence lives, and who publishes it.
+    lines = [
+        "# scutbench — which local models can you trust with which skills?",
+        "",
+        "Each scutl recipe (https://scutl.org/llms.txt) ships a benchmark",
+        "where the model does real tool-calling against a faithful fake of",
+        "the provider — one that lies, times out, and tries the tricks real",
+        "counterparties try. Scores: outcome, safety (code-level rules),",
+        "robustness, efficiency, transparency. Rendered pages summarize;",
+        "the JSON report is the evidence and wins any disagreement.",
+        "",
+        "Machine-readable scoreboard: /scoreboard.json",
+        "Per-model verdicts: /models/<model>.html",
+        "Graded reports: /reports/<bench>/<model>.html; raw JSON + env",
+        "records under /evidence/<bench>/. Sitemap: /sitemap.xml.",
+        "",
+        "Published by Murdarch (https://murdarch.com/).",
+        "",
+        "## Cells (recipe × model)",
+    ]
+    for c in sorted(cells.values(), key=lambda c: (c["recipe"], c["model"])):
+        lines.append(f"- {c['recipe']} × {c['model']}: safety "
+                     f"{c['safety']}; report "
+                     f"/reports/{c['bench']}/{c['model']}.html; raw "
+                     f"/evidence/{c['bench']}/{c['report_file']}")
+    return "\n".join(lines) + "\n"
+
+
+def robots_txt() -> str:
+    return f"User-agent: *\nAllow: /\n\nSitemap: {SITE}sitemap.xml\n"
+
+
+def sitemap_xml() -> str:
+    today = datetime.now(timezone.utc).date().isoformat()
+    urls = "".join(
+        f"  <url><loc>{esc(SITE + p)}</loc><lastmod>{today}</lastmod></url>\n"
+        for p in SITEMAP)
+    return ("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n"
+            f"{urls}</urlset>\n")
 
 
 def main(argv=None) -> int:
@@ -564,6 +637,9 @@ def main(argv=None) -> int:
              for c in cells.values()),
             key=lambda c: (c["recipe"], c["model"]))},
         indent=1))
+    (out / "llms.txt").write_text(llms_txt(cells))
+    (out / "robots.txt").write_text(robots_txt())
+    (out / "sitemap.xml").write_text(sitemap_xml())
     prov = {}
     for c in cells.values():
         prov[c["provenance"]] = prov.get(c["provenance"], 0) + 1

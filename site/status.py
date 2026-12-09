@@ -64,7 +64,11 @@ def main(argv=None) -> int:
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     body = f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>scutl status</title><style>{CSS}</style></head><body>
+<title>scutl status</title>
+<meta name="description" content="Live status of scutl's own infrastructure, composed by the status-digest recipe from scheduled-jobs and uptime-monitoring runs.">
+<link rel="canonical" href="https://scutl.org/status.html">
+<link rel="describedby" href="/llms.txt" type="text/plain">
+<style>{CSS}</style></head><body>
 <nav><a href="index.html">scutl</a></nav>
 <h1>Status</h1>
 <p>This page IS the product demo: it is the latest digest composed by
@@ -82,7 +86,8 @@ page rendered {now}</p>
 <th>Observed</th></tr>{rows}</table>
 <h2>Open anomaly flags</h2><p>{flags_html}</p>
 <h2>Operator notes (verbatim)</h2><pre>{esc(notes)}</pre>
-<footer>Digests every 6h; flags latch until a human clears them.</footer>
+<footer>Digests every 6h; flags latch until a human clears them.
+Built by <a href="https://murdarch.com/">Murdarch</a>.</footer>
 </body></html>"""
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
