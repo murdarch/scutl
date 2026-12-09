@@ -62,3 +62,10 @@ recipe without an installer says so, cells without a pinned
 environment record wear a visible partial-provenance marker, and the
 held-out benchmark rounds that keep the public numbers honest stay
 private.
+
+## Credits
+
+Built by [Murdarch](https://murdarch.com/). The research behind the
+recipes — including the x402 provider census the payment recipes draw
+on — is published at <https://murdarch.com/reports/>. Benchmarks live
+at <https://scutbench.scutl.org/>.
