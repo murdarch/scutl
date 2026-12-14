@@ -277,3 +277,9 @@ at 14:35Z, after the source's 13:30Z stage and 14:00Z B2 push. Walls
 ratified 2026-12-14: storage 500 GB, single put 1 GB (cst-px98.3).
 Cold-tier rotation of sets older than 30 days is housekeeping, not yet
 automated (the CLI has no cold put).
+`ops/dedi1-offsite-restore-stage.sh` is the read side for the monthly
+off-site restore drill: on the 1st (bell job `dedi1-offsite-restore-stage`,
+09:05 dedi-2 local, after the 14:35Z pull) it silo-gets the newest
+ledger tar and its manifest out of the bucket into
+`~/.scutl/offsite-restore/<day>/`, re-checks the manifest, and the drill
+host pulls that dir over a `rrsync -ro` key. Staged copies kept 7 days.
