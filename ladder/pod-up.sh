@@ -38,7 +38,12 @@ if [ -z "$SERVER" ]; then
   }
   [ -d llama.cpp ] || git clone --depth 1 --branch "$LLAMA_CPP_TAG" \
     https://github.com/ggml-org/llama.cpp
-  cmake -S llama.cpp -B llama.cpp/build -DGGML_CUDA=ON
+  # UI OFF: the 'latest' prebuilt UI tarball no longer matches a pinned
+  # tag's embed tool (cst-e8p3); the server API does not need the UI.
+  # CUDA arch: set CUDA_ARCH to the card (80 = A100, 86 = A40, 89 = 4090).
+  cmake -S llama.cpp -B llama.cpp/build -DGGML_CUDA=ON \
+    -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCH:-80;86;89}" \
+    -DLLAMA_BUILD_UI=OFF -DLLAMA_USE_PREBUILT_UI=OFF
   cmake --build llama.cpp/build -j"$(nproc)" --target llama-server
   SERVER="$WORK/llama.cpp/build/bin/llama-server"
 fi
@@ -51,9 +56,11 @@ for cand in "$WORK/$MODEL_FILE" "$VOLUME/$MODEL_FILE" "/root/$MODEL_FILE"; do
 done
 if [ -z "$MODEL_PATH" ]; then
   echo "== $MODEL_FILE not cached; downloading (pod-local disk) =="
-  pip install -q "huggingface_hub[cli]" hf_transfer
-  HF_HUB_ENABLE_HF_TRANSFER=1 hf download "$MODEL_REPO" "$MODEL_FILE" \
-    --local-dir /root
+  # aria2c against the resolve URL: ~190 MB/s; unauthenticated hf download
+  # stalled to ~0 MB/s on 2026-12-05 (ledger memory runpod-cap-guard-and-a100-2026-12)
+  command -v aria2c >/dev/null || { apt-get update -qq && apt-get install -y -qq aria2 >/dev/null; }
+  aria2c -x8 -s8 -c --file-allocation=none --summary-interval=60 -d /root -o "$MODEL_FILE" \
+    "https://huggingface.co/$MODEL_REPO/resolve/main/$MODEL_FILE"
   MODEL_PATH="/root/$MODEL_FILE"
   echo "== consider: cp -f $MODEL_PATH $WORK/ before teardown (17-30 GB re-download otherwise) =="
 fi
