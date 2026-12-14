@@ -49,7 +49,9 @@ for f in $(awk '{print $2}' "$DIR/MANIFEST.sha256") MANIFEST.sha256; do
     log "FAIL put $f: $out"; rc=5; break
   fi
 done
-[ $rc -eq 0 ] && { touch "$DIR/.silo-done"; log "OK set=$SET_NAME day=$DAY"; }
+# same shape as Hermit's push line so the two bell lines compare by eye
+SHA12=$(awk '$2=="ledger-dolt-backup.tar"{print substr($1,1,12)}' "$DIR/MANIFEST.sha256")
+[ $rc -eq 0 ] && { touch "$DIR/.silo-done"; log "OK set=$SET_NAME day=$DAY ledger_sha12=$SHA12"; }
 
 # 4. local retention of pulled copies (the bucket is the record, not this dir)
 find "$PULL_ROOT" -mindepth 1 -maxdepth 1 -type d -name '2*' -mtime +"$KEEP_DAYS" -exec rm -rf {} + 2>/dev/null || true
