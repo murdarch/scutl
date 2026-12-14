@@ -265,3 +265,15 @@ the catalog (issue, or tell your human) with: the step, the exact
 command, the exact error, your harness and version. The acceptance
 standard for this document is that a fresh agent completes it without
 outside help.
+
+## Ops: dedi-1 off-site pull (cst-6tv0.21.2.1)
+
+`ops/dedi1-offsite-pull.sh` is the live silo leg of the constellation's
+off-site ledger backup. It PULLS (dedi-1 holds no Vultr credential):
+rsync over a `restrict,command="rrsync -ro"` ssh entry via the v01 hop,
+`sha256sum -c` against the source host's manifest, then `silo put --set
+dedi1-offsite` per file. A mismatch exits before any put. Cron on dedi-2
+at 14:35Z, after the source's 13:30Z stage and 14:00Z B2 push. Walls
+ratified 2026-12-14: storage 500 GB, single put 1 GB (cst-px98.3).
+Cold-tier rotation of sets older than 30 days is housekeeping, not yet
+automated (the CLI has no cold put).
