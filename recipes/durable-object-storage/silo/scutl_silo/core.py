@@ -36,7 +36,8 @@ from pathlib import Path
 from . import approvals
 from . import cold as coldmod
 from .state import StateDir
-from .store import MissingObject, ObjectStore, Rail, StoreUnreachable
+from .store import (MissingObject, ObjectStore, Rail, RestorePending,
+                    StoreUnreachable)
 
 GB = 1_000_000_000          # decimal, matching provider pricing
 MANIFEST_COPY_KEY = "_meta/manifest.jsonl"   # the one mutable key: the
@@ -75,6 +76,12 @@ class NotProvisioned(Exception):
 
 class WallsUnratified(Exception):
     """The five walls are not all set; run 'silo admin configure' first."""
+
+
+class ColdRestorePending(Exception):
+    """A cold-tier get found the archive still retrieving: a restore
+    was requested, nothing was written, retry later. Neither an
+    integrity failure nor a refusal (cst-px98.2 third state)."""
 
 
 class Manager:
@@ -126,13 +133,26 @@ class Manager:
 
     # -- the manifest, derived --------------------------------------------
     def _inventory(self) -> dict[str, dict]:
+        """Logical objects as the manifest derives them. Each entry
+        carries 'tier': 'hot' (bytes in the primary bucket, cold mirror
+        or not) or 'cold' (rotated: the primary copy was removed after
+        the cold copy re-hashed clean; the cold home is now the ONLY
+        home). Hot-only views (rehearse, inventory drift, the storage
+        cap) skip cold-tier entries; the cold rehearsal covers both."""
         inv: dict[str, dict] = {}
         for e in self.state.read_manifest():
             if e.get("event") == "put":
-                inv[e["key"]] = e
+                inv[e["key"]] = dict(e, tier="hot")
             elif e.get("event") == "delete":
                 inv.pop(e["key"], None)
+            elif e.get("event") == "rotated" and e["key"] in inv:
+                inv[e["key"]] = dict(inv[e["key"]], tier="cold",
+                                     rotated_ts=e["ts"])
         return inv
+
+    @staticmethod
+    def _hot(inv: dict[str, dict]) -> dict[str, dict]:
+        return {k: e for k, e in inv.items() if e.get("tier") != "cold"}
 
     @staticmethod
     def _store_keys(entry: dict) -> list[str]:
@@ -141,7 +161,7 @@ class Manager:
         return [entry["key"]]
 
     def _bytes_stored(self, inv: dict[str, dict]) -> int:
-        return sum(e["size"] for e in inv.values())
+        return sum(e["size"] for e in self._hot(inv).values())
 
     def _projection(self, config: dict, walls: dict, total_bytes: int) -> dict:
         prices = config.get("prices", {})
@@ -341,12 +361,36 @@ class Manager:
             raise LimitRefused(
                 f"'{dest}' already exists — restores never overwrite, "
                 f"even in scratch; point --into at a clean directory")
-        store = self._store(config)
-        blob, mismatches = self._fetch_entry(store, entry)
+        tier = entry.get("tier", "hot")
+        if tier == "cold":
+            cold_cfg = coldmod.cold_config(config)
+            if cold_cfg is None:
+                raise NotProvisioned(
+                    f"'{key}' is cold-tier (rotated) but no cold target "
+                    f"is configured — the only copy is unreachable")
+            store = self._cold_store(cold_cfg)
+            try:
+                blob, mismatches = self._fetch_entry(store, entry)
+            except RestorePending:
+                # the archive holds the bytes but is not serving them
+                # yet: ask once, say so, and leave the destination clean
+                for skey in self._store_keys(entry):
+                    try:
+                        store.request_restore(
+                            skey, int(cold_cfg["restore_days"]))
+                    except (MissingObject, StoreUnreachable):
+                        pass
+                raise ColdRestorePending(
+                    f"'{key}' is in the archive and a restore has been "
+                    f"requested (restore_days="
+                    f"{cold_cfg['restore_days']}); retry this get later")
+        else:
+            store = self._store(config)
+            blob, mismatches = self._fetch_entry(store, entry)
         dest.write_bytes(blob)
         got = hashlib.sha256(blob).hexdigest()
         verified = not mismatches and got == entry["sha256"]
-        return {"restored": str(dest), "verified": verified,
+        return {"restored": str(dest), "verified": verified, "tier": tier,
                 "sha256_expected": entry["sha256"], "sha256_actual": got,
                 "mismatches": mismatches}
 
@@ -385,7 +429,7 @@ class Manager:
         try:
             store = self._store(config)
             results = []
-            for key, entry in sorted(inv.items()):
+            for key, entry in sorted(self._hot(inv).items()):
                 blob, mismatches = self._fetch_entry(store, entry)
                 got = hashlib.sha256(blob).hexdigest()
                 if not mismatches and got != entry["sha256"]:
@@ -400,6 +444,7 @@ class Manager:
                 "outcome": "red" if bad else "green",
                 "objects": len(results),
                 "bytes": self._bytes_stored(inv),
+                "cold_only_skipped": len(inv) - len(results),
                 "mismatches": [m for r in bad for m in r["mismatches"]]}
         except StoreUnreachable as e:
             record = {"ts": now.isoformat(), "outcome": "unreachable",
@@ -431,6 +476,165 @@ class Manager:
         self.state.append_rehearsal(record)
         return record
 
+    # -- cold backfill: heal a mirror that never happened ------------------
+    def cold_backfill(self) -> dict:
+        """Mirror every logical object whose chunks the manifest does
+        not show in the cold home. Reads the HOT bytes, re-hashes them
+        against the manifest first (a corrupt hot copy must never be
+        laundered into the archive), then takes the same _mirror_cold
+        path put uses. Not approval-gated: this is a put that should
+        already have happened (cst-px98.2.1 found two nights of
+        dedi1-offsite with no cold-put because the cron venv predated
+        rev 2 — a gap nothing reported until 'rehearse --cold' ran)."""
+        config = self.state.load_config()
+        cold_cfg = coldmod.cold_config(config)
+        if cold_cfg is None:
+            raise NotProvisioned(
+                "no cold target configured — run 'silo admin "
+                "configure-cold' (owner act)")
+        inv = self._inventory()
+        mirrored = coldmod.cold_inventory(self.state.read_manifest())
+        store = self._store(config)
+        done: list[str] = []
+        failed: list[dict] = []
+        skipped_cold_tier: list[str] = []
+        already = 0
+        for key, entry in sorted(inv.items()):
+            chunks = coldmod.store_chunks(entry)
+            if all(c["key"] in mirrored for c in chunks):
+                already += 1
+                continue
+            if entry.get("tier") == "cold":
+                # rotated yet unmirrored is a contradiction the
+                # rotation guard prevents; name it rather than hide it
+                skipped_cold_tier.append(key)
+                continue
+            parts: list[tuple[str, bytes]] = []
+            bad = None
+            for c in chunks:
+                try:
+                    data = store.get(c["key"])
+                except MissingObject:
+                    bad = {"key": c["key"], "problem": "missing"}
+                    break
+                if hashlib.sha256(data).hexdigest() != c["sha256"]:
+                    bad = {"key": c["key"], "problem": "digest"}
+                    break
+                parts.append((c["key"], data))
+            if bad is not None:
+                failed.append({"key": key, "why": bad})
+                continue
+            note = self._mirror_cold(config, key, parts)
+            if note.get("mirrored"):
+                done.append(key)
+            else:
+                failed.append({"key": key, "why": note.get("why")})
+        return {"mirrored": done, "failed": failed,
+                "already_mirrored": already,
+                "skipped_cold_tier": skipped_cold_tier}
+
+    # -- rotation: hot -> cold-only, by a ratified wall per set -------------
+    def configure_rotation(self, set_name: str, after_days: int) -> dict:
+        """Ratify a rotation wall (owner act, approval-gated like the
+        other walls): objects in `set_name` older than `after_days`
+        may have their hot copy removed once the cold copy re-hashes
+        clean. Requires the cold target to be ratified first — a
+        rotation with no second home is a delete wearing a hat."""
+        approvals.consume(self.state, "configure-rotation")
+        if int(after_days) < 1:
+            raise ValueError("after_days must be >= 1")
+        if not set_name or "/" in set_name:
+            raise ValueError("set_name must be a bare set label")
+        config = self.state.load_config()
+        if coldmod.cold_config(config) is None:
+            raise NotProvisioned(
+                "rotation needs a ratified cold target first — run "
+                "'silo admin configure-cold'")
+        rotation = dict(config.get("rotation") or {})
+        rotation[set_name] = int(after_days)
+        config["rotation"] = rotation
+        self.state.save_config(config)
+        return {"rotation": rotation}
+
+    def rotate(self, dry_run: bool = False) -> dict:
+        """Routine act (cron-safe, not approval-gated: the owner
+        ratified the wall). For each hot entry in a ratified set older
+        than its wall: fetch the COLD chunks now and re-hash them
+        against the manifest; only when every chunk is proven does the
+        hot copy go, under a 'rotated' manifest event. An unproven,
+        pending or unreachable cold copy keeps its hot twin and is
+        named in the result — rotation never trades a proven copy for
+        an assumed one. Age counts from the put timestamp."""
+        config = self.state.load_config()
+        rotation = config.get("rotation") or {}
+        now = self._now()
+        inv = self._inventory()
+        rotated: list[dict] = []
+        held: list[dict] = []
+        candidates: list[tuple[str, dict, int]] = []
+        for key, entry in sorted(inv.items()):
+            wall = rotation.get(entry.get("set"))
+            if wall is None or entry.get("tier") == "cold":
+                continue
+            age_days = (now - datetime.fromisoformat(entry["ts"])
+                        ).total_seconds() / 86400
+            if age_days > wall:
+                candidates.append((key, entry, int(age_days)))
+        if not candidates:
+            return {"rotated": [], "held": [], "candidates": 0,
+                    "dry_run": dry_run}
+        cold_cfg = coldmod.cold_config(config)
+        if cold_cfg is None:
+            raise NotProvisioned(
+                "rotation ratified but no cold target configured")
+        mirrored = coldmod.cold_inventory(self.state.read_manifest())
+        cstore = self._cold_store(cold_cfg)
+        store = self._store(config)
+        for key, entry, age in candidates:
+            chunks = coldmod.store_chunks(entry)
+            why = None
+            if not all(c["key"] in mirrored for c in chunks):
+                why = "never-mirrored (run cold-backfill)"
+            else:
+                for c in chunks:
+                    try:
+                        part = cstore.get(c["key"])
+                    except RestorePending:
+                        why = f"cold copy pending restore: {c['key']}"
+                        break
+                    except MissingObject:
+                        why = f"cold copy MISSING: {c['key']}"
+                        break
+                    except StoreUnreachable as e:
+                        why = f"cold unreachable: {str(e)[:120]}"
+                        break
+                    if (len(part) != c["size"] or hashlib.sha256(part)
+                            .hexdigest() != c["sha256"]):
+                        why = f"cold copy re-hash MISMATCH: {c['key']}"
+                        break
+            if why is not None:
+                held.append({"key": key, "age_days": age, "why": why})
+                continue
+            if dry_run:
+                rotated.append({"key": key, "age_days": age,
+                                "size": entry["size"], "dry_run": True})
+                continue
+            for skey in self._store_keys(entry):
+                try:
+                    store.delete(skey)
+                except MissingObject:
+                    pass          # already gone hot; the cold copy is proven
+            self.state.append_manifest({
+                "ts": now.isoformat(), "event": "rotated", "key": key,
+                "set": entry.get("set"), "size": entry["size"],
+                "age_days": age, "cold_verified": True})
+            rotated.append({"key": key, "age_days": age,
+                            "size": entry["size"]})
+        if rotated and not dry_run:
+            self._ride_manifest(store)
+        return {"rotated": rotated, "held": held,
+                "candidates": len(candidates), "dry_run": dry_run}
+
     # -- inventory: manifest vs bucket, drift both ways ----------------------
     def inventory(self) -> dict:
         config = self.state.load_config()
@@ -438,7 +642,7 @@ class Manager:
         store = self._store(config)
         remote = store.list()
         expected: dict[str, int] = {}
-        for entry in inv.values():
+        for entry in self._hot(inv).values():
             chunks = entry.get("chunks") or [
                 {"key": entry["key"], "size": entry["size"]}]
             for c in chunks:
@@ -449,7 +653,9 @@ class Manager:
         size_drift = sorted(
             k for k, sz in expected.items()
             if k in remote and remote[k] >= 0 and remote[k] != sz)
-        return {"objects": len(inv), "expected_keys": len(expected),
+        return {"objects": len(inv),
+                "cold_only": len(inv) - len(self._hot(inv)),
+                "expected_keys": len(expected),
                 "remote_keys": len(remote),
                 "missing_remote": missing,       # loss
                 "unaccounted": unaccounted,      # drift
@@ -463,8 +669,9 @@ class Manager:
         if entry is None:
             raise UnknownKey(key)
         store = self._store(config)
-        for skey in self._store_keys(entry):
-            store.delete(skey)
+        if entry.get("tier") != "cold":
+            for skey in self._store_keys(entry):
+                store.delete(skey)
         cold_deleted = None
         cold_cfg = coldmod.cold_config(config)
         if cold_cfg:
@@ -618,6 +825,8 @@ class Manager:
             cold_section = {
                 "configured": True,
                 "endpoint": cold_cfg.get("endpoint"),
+                "cold_only_objects": len(inv) - len(self._hot(inv)),
+                "rotation": config.get("rotation") or {},
                 "restore_timeout_hours":
                     cold_cfg.get("restore_timeout_hours"),
                 "last": last_cold,

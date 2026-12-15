@@ -7,7 +7,8 @@ The admin op consumes (deletes) the token. One token, one operation.
 
 Honest scope note carries over unchanged: this is an *out-of-band
 consent channel*, not a cryptographic barrier. Gated here: configure
-(the walls), provision (real spend accrues from that moment), delete
+(the walls), configure-cold and configure-rotation (the second home
+and the wall that lets a hot copy go), provision (real spend accrues from that moment), delete
 (removing a backup is the highest-stakes write in the recipe), and
 teardown (everything dies at once). Deliberately NOT gated: put, get,
 rehearse, inventory, report — backing up and PROVING the backup must
@@ -19,8 +20,8 @@ from __future__ import annotations
 
 from .state import StateDir
 
-ADMIN_OPS = ("configure", "configure-cold", "provision", "delete",
-             "teardown")
+ADMIN_OPS = ("configure", "configure-cold", "configure-rotation",
+             "provision", "delete", "teardown")
 
 
 class ApprovalRequired(Exception):

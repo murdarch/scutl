@@ -135,6 +135,24 @@ decide:
     # switching to Glacier-style async retrieval, never as the expected
     # path. HEAD reports content-length 0 while archived, so durability
     # is proven by the rehearsal's digest re-hash, never by size headers.
+    #
+    # rev-2.1 ROTATION (cst-px98.2.1, 2026-12-15): a per-set wall,
+    # 'silo admin configure-rotation --set S --after-days N' (owner
+    # act, approval-gated like the other walls, refused without a
+    # ratified cold target). 'silo rotate' (routine, cron-safe) then
+    # moves objects past the wall to cold-only: the cold chunks are
+    # fetched and re-hashed against the manifest RIGHT THEN, and only a
+    # proven cold copy lets the hot copy go (a 'rotated' manifest
+    # event). Never-mirrored, missing, mismatched, pending or
+    # unreachable cold copies HOLD their hot twin and are named in the
+    # result. Hot rehearsal/inventory/cap skip cold-only objects; the
+    # cold rehearsal keeps covering them; get() reads them from cold.
+    # 'silo cold-backfill' (ungated: a put that should already have
+    # happened) mirrors anything the manifest shows as never reaching
+    # cold, re-hashing the hot bytes first so a corrupt hot copy is
+    # never laundered into the archive. Found-by: the dedi-2 cron venv
+    # ran a pre-rev-2 package for two nights of dedi1-offsite with no
+    # cold-put and nothing reporting it until 'rehearse --cold' ran.
 
   - id: key-custody
     question: "Which credential owns the backup rail?"

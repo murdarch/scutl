@@ -23,8 +23,9 @@ import sys
 
 from . import approvals
 from .approvals import ApprovalRequired
-from .core import (DenyListed, IntegrityError, LimitRefused, Manager,
-                   NotProvisioned, UnknownKey, WallsUnratified)
+from .core import (ColdRestorePending, DenyListed, IntegrityError,
+                   LimitRefused, Manager, NotProvisioned, UnknownKey,
+                   WallsUnratified)
 from .state import NotConfigured, StateDir
 from .store import StoreUnreachable
 
@@ -64,6 +65,14 @@ def main(argv: list[str] | None = None) -> None:
                     help="rehearse the Archive cold target (two-phase: "
                          "pends what the archive is still retrieving)")
     sub.add_parser("inventory")
+    sub.add_parser("cold-backfill",
+                   help="mirror into the cold home every object the "
+                        "manifest shows as never reaching it")
+    rt = sub.add_parser("rotate",
+                        help="hot -> cold-only for objects past their "
+                             "set's ratified rotation wall; the cold "
+                             "copy is re-hashed first")
+    rt.add_argument("--dry-run", action="store_true")
 
     pp = sub.add_parser("put")
     pp.add_argument("path")
@@ -104,6 +113,11 @@ def main(argv: list[str] | None = None) -> None:
                          "keypair (JSON or two lines)")
     cc.add_argument("--region", default="us-east-1")
     cc.add_argument("--subscription-id", default="")
+    cr = asub.add_parser("configure-rotation")
+    cr.add_argument("--set", dest="set_name", required=True)
+    cr.add_argument("--after-days", type=int, required=True,
+                    help="ratified wall: hot copies older than this may "
+                         "be removed once the cold copy re-hashes clean")
     pv = asub.add_parser("provision")
     pv.add_argument("--cluster-id", type=int, required=True)
     pv.add_argument("--tier-id", type=int, required=True)
@@ -132,6 +146,10 @@ def main(argv: list[str] | None = None) -> None:
                    else manager.rehearse())
         elif args.cmd == "inventory":
             out = manager.inventory()
+        elif args.cmd == "cold-backfill":
+            out = manager.cold_backfill()
+        elif args.cmd == "rotate":
+            out = manager.rotate(dry_run=args.dry_run)
         elif args.cmd == "put":
             out = manager.put(args.path, set_name=args.set_name)
         elif args.cmd == "get":
@@ -157,6 +175,8 @@ def main(argv: list[str] | None = None) -> None:
                 args.endpoint, args.bucket, args.restore_timeout_hours,
                 args.restore_days, args.creds_file, region=args.region,
                 subscription_id=args.subscription_id)
+        elif args.cmd == "admin" and args.op == "configure-rotation":
+            out = manager.configure_rotation(args.set_name, args.after_days)
         elif args.cmd == "admin" and args.op == "provision":
             from .s3live import VultrRail
             manager = Manager(state=state, rail=VultrRail(
@@ -183,6 +203,8 @@ def main(argv: list[str] | None = None) -> None:
         fail("limit-refused", str(e), 5)
     except UnknownKey as e:
         fail("unknown-key", f"no manifest entry for '{e}'", 5)
+    except ColdRestorePending as e:
+        fail("restore-pending", str(e), 1)
     except IntegrityError as e:
         fail("integrity", str(e), 6)
     except StoreUnreachable as e:

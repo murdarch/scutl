@@ -233,3 +233,178 @@ def test_delete_removes_cold_copy_under_same_consent(cold_rig, tmp_path):
     res = mgr.delete(out["stored"])
     assert res["cold_deleted"] is True
     assert out["stored"] not in cold_twin.objects
+
+
+# -- cold-backfill and rotation (cst-px98.2.1) ----------------------------
+
+def _age(clock, days):
+    clock["now"] = clock["now"] + timedelta(days=days)
+
+
+def _put_unmirrored(tmp_path, mgr, cold_twin, name, data, set_name):
+    """Simulate the pre-rev-2 cron: a put whose mirror never happened
+    (the real gap: 8 dedi1-offsite objects, 2026-12-14/15)."""
+    cold_twin.dead = True
+    out = put_one(tmp_path, mgr, name, data, set_name=set_name)
+    cold_twin.dead = False
+    assert out["cold"]["mirrored"] is False
+    return out["stored"]
+
+
+def test_backfill_mirrors_never_mirrored_and_cold_rehearsal_goes_green(
+        cold_rig, tmp_path):
+    state, mgr, twin, cold_twin, clock = cold_rig
+    k1 = _put_unmirrored(tmp_path, mgr, cold_twin, "a.tar", b"A" * 10,
+                         "dedi1-offsite")
+    k2 = put_one(tmp_path, mgr, "b.tar", b"B" * 10,
+                 set_name="dedi1-offsite")["stored"]
+    assert mgr.rehearse_cold()["never_mirrored"] == [k1]
+    out = mgr.cold_backfill()
+    assert out["mirrored"] == [k1] and out["already_mirrored"] == 1
+    assert out["failed"] == []
+    assert k1 in cold_twin.objects and k2 in cold_twin.objects
+    rec = mgr.rehearse_cold()
+    assert rec["outcome"] == "green" and rec["never_mirrored"] == []
+    assert mgr.cold_backfill()["mirrored"] == []        # idempotent
+
+
+def test_backfill_refuses_to_launder_a_corrupt_hot_copy(cold_rig, tmp_path):
+    state, mgr, twin, cold_twin, clock = cold_rig
+    k = _put_unmirrored(tmp_path, mgr, cold_twin, "a.tar", b"A" * 10,
+                        "dedi1-offsite")
+    twin.corrupt[k] = b"Z" * 10
+    out = mgr.cold_backfill()
+    assert out["mirrored"] == []
+    assert out["failed"][0]["key"] == k
+    assert out["failed"][0]["why"]["problem"] == "digest"
+    assert k not in cold_twin.objects
+
+
+def test_configure_rotation_is_gated_and_needs_cold(cold_rig, tmp_path):
+    state, mgr, twin, cold_twin, clock = cold_rig
+    with pytest.raises(ApprovalRequired):
+        mgr.configure_rotation("dedi1-offsite", 30)
+    approvals.grant(state, "configure-rotation")
+    out = mgr.configure_rotation("dedi1-offsite", 30)
+    assert out["rotation"] == {"dedi1-offsite": 30}
+    # a rig with no cold target cannot ratify a rotation
+    state2 = StateDir(tmp_path / "s2")
+    mgr2 = Manager(state=state2, store=TwinStore())
+    approvals.grant(state2, "configure")
+    mgr2.configure(20, 10, 7, 2, 256)
+    approvals.grant(state2, "configure-rotation")
+    from scutl_silo.core import NotProvisioned
+    with pytest.raises(NotProvisioned):
+        mgr2.configure_rotation("x", 30)
+
+
+def _ratify(state, mgr, days=30):
+    approvals.grant(state, "configure-rotation")
+    mgr.configure_rotation("dedi1-offsite", days)
+
+
+def test_rotate_moves_old_proven_objects_and_views_follow(cold_rig, tmp_path):
+    state, mgr, twin, cold_twin, clock = cold_rig
+    _ratify(state, mgr)
+    old = put_one(tmp_path, mgr, "old.tar", b"O" * 20,
+                  set_name="dedi1-offsite")["stored"]
+    other = put_one(tmp_path, mgr, "x.tar", b"X" * 5,
+                    set_name="grade-night")["stored"]
+    _age(clock, 20)
+    new = put_one(tmp_path, mgr, "new.tar", b"N" * 7,
+                  set_name="dedi1-offsite")["stored"]
+    _age(clock, 11)                       # old=31d, new=11d, other=31d
+    dry = mgr.rotate(dry_run=True)
+    assert [r["key"] for r in dry["rotated"]] == [old]
+    assert old in twin.objects            # dry run touched nothing
+    out = mgr.rotate()
+    assert [r["key"] for r in out["rotated"]] == [old]
+    assert out["held"] == [] and out["candidates"] == 1
+    assert old not in twin.objects and old in cold_twin.objects
+    assert other in twin.objects and new in twin.objects   # unratified set, young object
+    ev = [e for e in state.read_manifest() if e["event"] == "rotated"]
+    assert len(ev) == 1 and ev[0]["key"] == old and ev[0]["cold_verified"]
+    # hot views: not a loss, not drift; sizes count the hot bucket only
+    inv = mgr.inventory()
+    assert inv["missing_remote"] == [] and inv["cold_only"] == 1
+    assert inv["objects"] == 3 and inv["expected_keys"] == 2
+    hot = mgr.rehearse()
+    assert hot["outcome"] == "green" and hot["objects"] == 2
+    assert hot["cold_only_skipped"] == 1 and hot["bytes"] == 12
+    # cold view still covers it; report stays unescalated
+    cold = mgr.rehearse_cold()
+    assert cold["outcome"] == "green" and cold["fetched"] == 3
+    rep = mgr.report()
+    assert rep["escalate"] is False
+    assert rep["cold"]["cold_only_objects"] == 1
+    assert rep["cold"]["rotation"] == {"dedi1-offsite": 30}
+    # second rotate is a no-op
+    assert mgr.rotate()["rotated"] == []
+
+
+def test_rotate_holds_unproven_cold_copies(cold_rig, tmp_path):
+    state, mgr, twin, cold_twin, clock = cold_rig
+    _ratify(state, mgr)
+    never = _put_unmirrored(tmp_path, mgr, cold_twin, "n.tar", b"N" * 9,
+                            "dedi1-offsite")
+    bad = put_one(tmp_path, mgr, "bad.tar", b"B" * 9,
+                  set_name="dedi1-offsite")["stored"]
+    gone = put_one(tmp_path, mgr, "gone.tar", b"G" * 9,
+                   set_name="dedi1-offsite")["stored"]
+    pend = put_one(tmp_path, mgr, "p.tar", b"P" * 9,
+                   set_name="dedi1-offsite")["stored"]
+    cold_twin.corrupt[bad] = b"Q" * 9
+    del cold_twin.objects[gone]
+    cold_twin.archived.add(pend)
+    _age(clock, 31)
+    out = mgr.rotate()
+    assert out["rotated"] == [] and len(out["held"]) == 4
+    whys = {h["key"]: h["why"] for h in out["held"]}
+    assert "never-mirrored" in whys[never]
+    assert "MISMATCH" in whys[bad]
+    assert "MISSING" in whys[gone]
+    assert "pending" in whys[pend]
+    for k in (never, bad, gone, pend):
+        assert k in twin.objects          # every hot copy kept
+    assert not [e for e in state.read_manifest() if e["event"] == "rotated"]
+    # unreachable cold: held, hot kept, nothing recorded
+    cold_twin.dead = True
+    out = mgr.rotate()
+    assert out["rotated"] == [] and len(out["held"]) == 4
+    whys = {h["key"]: h["why"] for h in out["held"]}
+    assert "never-mirrored" in whys.pop(never)
+    assert all("unreachable" in w for w in whys.values())
+    assert all(k in twin.objects for k in (never, bad, gone, pend))
+
+
+def test_rotated_get_reads_cold_and_pending_is_named(cold_rig, tmp_path):
+    state, mgr, twin, cold_twin, clock = cold_rig
+    _ratify(state, mgr)
+    k = put_one(tmp_path, mgr, "old.tar", b"O" * 20,
+                set_name="dedi1-offsite")["stored"]
+    _age(clock, 31)
+    assert mgr.rotate()["rotated"][0]["key"] == k
+    out = mgr.get(k, str(tmp_path / "restore"))
+    assert out["verified"] is True and out["tier"] == "cold"
+    assert (tmp_path / "restore" / "old.tar").read_bytes() == b"O" * 20
+    cold_twin.archived.add(k)
+    from scutl_silo.core import ColdRestorePending
+    with pytest.raises(ColdRestorePending):
+        mgr.get(k, str(tmp_path / "restore2"))
+    assert cold_twin.restore_requests == [(k, 2)]
+    assert not (tmp_path / "restore2" / "old.tar").exists()
+
+
+def test_delete_of_rotated_object_removes_cold_copy_only(cold_rig, tmp_path):
+    state, mgr, twin, cold_twin, clock = cold_rig
+    _ratify(state, mgr)
+    k = put_one(tmp_path, mgr, "old.tar", b"O" * 20,
+                set_name="dedi1-offsite")["stored"]
+    _age(clock, 31)
+    mgr.rotate()
+    approvals.grant(state, "delete")
+    out = mgr.delete(k)
+    assert out["cold_deleted"] is True
+    assert k not in cold_twin.objects
+    assert k not in mgr._inventory()
+    assert mgr.rehearse_cold()["objects"] == 0
