@@ -14,7 +14,8 @@
 # pushes to B2 14:00Z). After the puts: cold-backfill, rotate (cst-px98.2.1),
 # and on Sundays a cold rehearsal; none of those change the exit code.
 # Env: SILO (silo CLI), PULL_HOST (ssh host alias), PULL_ROOT (local staging),
-# KEEP_DAYS (local retention of pulled copies, default 3).
+# KEEP_DAYS (local retention of pulled copies, default 3), COLD_BUDGET_MB
+# (cap on bytes the Sunday cold rehearsal fetches, default 2048).
 set -euo pipefail
 DAY="${1:-$(date -u +%Y%m%d)}"
 SILO="${SILO:-$HOME/.scutl/silo-venv/bin/silo}"
@@ -81,9 +82,14 @@ fi
 # 7. weekly cold rehearsal (Sundays UTC): the second home is proven by
 #    its own re-hash, inside the report's 14-day cold horizon. The bell
 #    is at its ratified job cap, so this rides here rather than as a job.
+#    Windowed (cst-y0a6): each object is re-fetched once per ratified
+#    rehearsal_interval_days, oldest proof first, at most COLD_BUDGET_MB
+#    per run, so weekly egress is bounded by the window, not by the age
+#    of the archive. `silo report` names any proof that ages past the
+#    horizon, so deferral is visible, never silent.
 if [ "$(date -u +%u)" = "7" ] || [ "${FORCE_COLD_REHEARSE:-0}" = "1" ]; then
-  if out=$("$SILO" rehearse --cold 2>&1); then
-    log "rehearse-cold $(echo "$out" | python3 -c 'import sys,json;d=json.load(sys.stdin);print("%s fetched=%d never_mirrored=%d mismatches=%d pending=%d"%(d["outcome"],d.get("fetched",0),len(d.get("never_mirrored",[])),len(d.get("mismatches",[])),len(d.get("pending",[]))))' 2>/dev/null)"
+  if out=$("$SILO" rehearse --cold --windowed --budget-mb "${COLD_BUDGET_MB:-2048}" 2>&1); then
+    log "rehearse-cold $(echo "$out" | python3 -c 'import sys,json;d=json.load(sys.stdin);s=d.get("scope") or {};print("%s checked=%d/%d fetched=%d deferred=%d never_mirrored=%d mismatches=%d pending=%d"%(d["outcome"],d.get("checked",0),d.get("objects",0),d.get("fetched",0),s.get("deferred",0),len(d.get("never_mirrored",[])),len(d.get("mismatches",[])),len(d.get("pending",[]))))' 2>/dev/null)"
   else
     log "WARN rehearse-cold: $(echo "$out" | tail -1 | cut -c1-200)"
   fi

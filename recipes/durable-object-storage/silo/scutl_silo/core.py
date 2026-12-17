@@ -455,11 +455,18 @@ class Manager:
         self.state.append_rehearsal(record)
         return record
 
-    def rehearse_cold(self) -> dict:
+    def rehearse_cold(self, windowed: bool = False,
+                      budget_mb: int | None = None) -> dict:
         """The two-phase spine over the cold target. Phase A and B are
         the SAME invocation at different times — each run fetches what
         it can, pends what the archive is still retrieving, and
-        resolves earlier pendings (cold.py holds the semantics)."""
+        resolves earlier pendings (cold.py holds the semantics).
+
+        windowed (cst-y0a6): re-prove each object once per ratified
+        rehearsal_interval_days instead of re-fetching the whole cold
+        set every run, oldest proof first, within budget_mb. The
+        report names any object whose proof ages past the horizon, so
+        a window can defer a proof but never hide one."""
         config = self.state.load_config()
         cold_cfg = coldmod.cold_config(config)
         if cold_cfg is None:
@@ -470,9 +477,15 @@ class Manager:
         now = self._now()
         cold_records = [r for r in self.state.read_rehearsals()
                         if r.get("target") == "cold"]
+        due_days = None
+        if windowed:
+            due_days = float(
+                self._walls(config)["rehearsal_interval_days"])
+        budget = None if budget_mb is None else int(budget_mb) * 1024 * 1024
         record = coldmod.rehearse_cold(
             self._cold_store(cold_cfg), self.state.read_manifest(),
-            inv, cold_records, cold_cfg, now)
+            inv, cold_records, cold_cfg, now, due_days=due_days,
+            budget_bytes=budget)
         self.state.append_rehearsal(record)
         return record
 
@@ -822,7 +835,26 @@ class Manager:
                         f"cold rehearsal overdue: last ran "
                         f"{last_cold['ts']} ({cold_age_days:.1f}d ago), "
                         f"horizon {horizon_days}d")
+            # per-object: a windowed rehearsal (cst-y0a6) can run green
+            # tonight while some object's last proof ages out; the
+            # horizon applies to every object, not just the last run
+            mirrored = coldmod.cold_inventory(self.state.read_manifest())
+            proof = coldmod.stale_proofs(
+                inv, mirrored, coldmod.proven_at(cold_records, mirrored),
+                horizon_days, now)
+            if last_cold is not None and proof["stale"]:
+                breaches.append(
+                    f"cold proof stale: {len(proof['stale'])} object(s) "
+                    f"last proven more than {horizon_days}d ago, oldest "
+                    f"{proof['oldest_proof_days']}d: "
+                    f"{proof['stale'][:3]}")
+            if last_cold is not None and proof["never_proven"]:
+                breaches.append(
+                    f"cold proof missing: {len(proof['never_proven'])} "
+                    f"mirrored object(s) never proven by a cold fetch: "
+                    f"{proof['never_proven'][:3]}")
             cold_section = {
+                "proof": proof,
                 "configured": True,
                 "endpoint": cold_cfg.get("endpoint"),
                 "cold_only_objects": len(inv) - len(self._hot(inv)),

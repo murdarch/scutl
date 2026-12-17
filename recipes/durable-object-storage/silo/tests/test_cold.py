@@ -408,3 +408,108 @@ def test_delete_of_rotated_object_removes_cold_copy_only(cold_rig, tmp_path):
     assert k not in cold_twin.objects
     assert k not in mgr._inventory()
     assert mgr.rehearse_cold()["objects"] == 0
+
+
+# -- windowed rehearsal (cst-y0a6): bounded egress, nothing hidden ----------
+
+def _ages(rig_clock, days):
+    rig_clock["now"] = rig_clock["now"] + timedelta(days=days)
+
+
+def test_windowed_first_run_proves_everything_and_lists_it(cold_rig, tmp_path):
+    state, mgr, twin, cold_twin, clock = cold_rig
+    keys = [put_one(tmp_path, mgr, f"f{i}.jsonl", b"x" * (i + 1))["stored"]
+            for i in range(3)]
+    # the put-time read-back is the first proof: nothing is due yet
+    assert mgr.rehearse_cold(windowed=True)["fetched"] == 0
+    _ages(clock, 8)                        # interval 7 -> all due
+    rec = mgr.rehearse_cold(windowed=True)
+    assert rec["outcome"] == "green"
+    assert rec["checked"] == 3 and rec["fetched"] == 3
+    assert sorted(rec["proven"]) == sorted(keys)
+    assert rec["scope"]["due"] == 3 and rec["scope"]["deferred"] == 0
+
+
+def test_windowed_second_run_inside_interval_fetches_nothing(cold_rig, tmp_path):
+    state, mgr, twin, cold_twin, clock = cold_rig
+    put_one(tmp_path, mgr)
+    mgr.rehearse_cold(windowed=True)
+    _ages(clock, 1)
+    rec = mgr.rehearse_cold(windowed=True)
+    assert rec["outcome"] == "green" and rec["fetched"] == 0
+    assert rec["scope"]["unselected_proven"] == 1
+    assert mgr.report()["breaches"] == []
+
+
+def test_windowed_budget_takes_oldest_first_and_names_the_deferred(
+        cold_rig, tmp_path):
+    state, mgr, twin, cold_twin, clock = cold_rig
+    a = put_one(tmp_path, mgr, "a.jsonl", b"a" * 100)
+    _ages(clock, 1)
+    b = put_one(tmp_path, mgr, "b.jsonl", b"b" * 100)
+    # prove a, then (a day later) b, so a's proof is the older one
+    mgr.rehearse_cold(windowed=True)       # proves both; a and b same ts
+    _ages(clock, 8)                        # interval is 7 -> both due
+    # budget fits one object only
+    rec = mgr.rehearse_cold(windowed=True, budget_mb=0)
+    assert rec["checked"] == 1 and rec["scope"]["deferred"] == 1
+    first = rec["proven"][0]
+    _ages(clock, 1)
+    rec2 = mgr.rehearse_cold(windowed=True, budget_mb=0)
+    assert rec2["checked"] == 1 and rec2["proven"][0] != first
+    assert {first, rec2["proven"][0]} == {a["stored"], b["stored"]}
+
+
+def test_windowed_green_run_cannot_hide_a_proof_past_the_horizon(
+        cold_rig, tmp_path):
+    state, mgr, twin, cold_twin, clock = cold_rig
+    put_one(tmp_path, mgr, "a.jsonl", b"a" * 100)
+    put_one(tmp_path, mgr, "b.jsonl", b"b" * 100)
+    mgr.rehearse_cold(windowed=True)
+    _ages(clock, 15)                       # horizon 7*2=14 -> both stale
+    rec = mgr.rehearse_cold(windowed=True, budget_mb=0)   # proves one
+    assert rec["outcome"] == "green"
+    rep = mgr.report()
+    assert any("cold proof stale: 1 object" in b for b in rep["breaches"])
+    assert rep["cold"]["proof"]["stale"]
+
+
+def test_legacy_full_green_record_counts_as_proof(cold_rig, tmp_path):
+    state, mgr, twin, cold_twin, clock = cold_rig
+    put_one(tmp_path, mgr)
+    rec = mgr.rehearse_cold()              # pre-window full record...
+    assert "proven" in rec
+    # ...and an even older record written before 'proven' existed
+    legacy = {k: v for k, v in rec.items() if k not in ("proven", "checked")}
+    state.append_rehearsal(legacy)
+    _ages(clock, 1)
+    rec2 = mgr.rehearse_cold(windowed=True)
+    assert rec2["fetched"] == 0 and rec2["scope"]["unselected_proven"] == 1
+    assert mgr.report()["breaches"] == []
+
+
+def test_windowed_still_names_never_mirrored_outside_the_window(
+        cold_rig, tmp_path):
+    state, mgr, twin, cold_twin, clock = cold_rig
+    put_one(tmp_path, mgr, "a.jsonl")
+    cold_twin.dead = True                  # b's mirror fails at put time
+    try:
+        put_one(tmp_path, mgr, "b.jsonl")
+    finally:
+        cold_twin.dead = False
+    rec = mgr.rehearse_cold(windowed=True)
+    assert rec["outcome"] == "red" and rec["never_mirrored"]
+    assert rec["fetched"] == 0             # a inside interval, b has no mirror
+
+
+def test_windowed_pending_is_always_selected_until_resolved(cold_rig, tmp_path):
+    state, mgr, twin, cold_twin, clock = cold_rig
+    out = put_one(tmp_path, mgr)
+    cold_twin.archived.add(out["stored"])
+    _ages(clock, 8)                        # due; the archive pends it
+    rec = mgr.rehearse_cold(windowed=True)
+    assert rec["outcome"] == "pending"
+    _ages(clock, 1)
+    cold_twin.thaw(out["stored"])
+    rec2 = mgr.rehearse_cold(windowed=True)
+    assert rec2["outcome"] == "green" and rec2["resolved"] == [out["stored"]]

@@ -61,7 +61,7 @@ def cold_inventory(manifest: list[dict]) -> dict[str, dict]:
     for e in manifest:
         if e.get("event") == "cold-put":
             for c in e.get("chunks_cold", ()):
-                out[c["key"]] = c
+                out[c["key"]] = dict(c, mirrored_ts=e.get("ts"))
         elif e.get("event") == "delete":
             # a consented delete removes the logical key everywhere
             for c in store_chunks(e) if "sha256" in e else ():
@@ -82,28 +82,165 @@ def pending_since(cold_records: list[dict]) -> dict[str, str]:
     return since
 
 
+def proven_at(cold_records: list[dict],
+              mirrored: dict[str, dict]) -> dict[str, str]:
+    """store-key -> ISO ts of its most recent green cold proof (bytes
+    fetched from the cold home and matched against the manifest).
+    The put-time mirror is the first proof: _mirror_cold reads the
+    bytes back from the cold home and re-hashes them before it writes
+    the cold-put event, so a fresh mirror is proven as of its own ts,
+    and only AGES into due. Records since cst-y0a6 list the keys they
+    proved; an older FULL green record proved every key mirrored
+    before it ran, and is read that way so a windowed rehearsal never
+    re-proves from zero what a full one already proved."""
+    proven: dict[str, str] = {key: c["mirrored_ts"]
+                              for key, c in mirrored.items()
+                              if c.get("mirrored_ts")}
+    for rec in cold_records:
+        if rec.get("outcome") == "unreachable":
+            continue
+        if "proven" in rec:
+            for key in rec["proven"]:
+                if proven.get(key, "") <= rec["ts"]:
+                    proven[key] = rec["ts"]
+        elif rec.get("outcome") == "green":
+            for key, c in mirrored.items():
+                mts = c.get("mirrored_ts")
+                if (mts is None or mts <= rec["ts"]) and \
+                        proven.get(key, "") <= rec["ts"]:
+                    proven[key] = rec["ts"]
+    return proven
+
+
+def proof_age_days(entry: dict, mirrored: dict[str, dict],
+                   proven: dict[str, str], now: datetime) -> float | None:
+    """Oldest proof across the object's mirrored chunks, in days;
+    None when some mirrored chunk has never been proven. Chunks the
+    manifest never shows reaching the cold home are drift, named by
+    rehearse_cold itself, and do not count as unproven here."""
+    worst: float | None = 0.0
+    for c in store_chunks(entry):
+        if c["key"] not in mirrored:
+            continue
+        ts = proven.get(c["key"])
+        if ts is None:
+            return None
+        age = (now - datetime.fromisoformat(ts)).total_seconds() / 86400
+        worst = max(worst or 0.0, age)
+    return worst
+
+
+def select_due(inventory: dict[str, dict], mirrored: dict[str, dict],
+               proven: dict[str, str], prior_pending: dict[str, str],
+               due_days: float, budget_bytes: int | None,
+               now: datetime) -> tuple[dict[str, dict], dict]:
+    """The window (cst-y0a6): which logical objects this invocation
+    fetches. Due = a pending to resolve, a chunk never proven, or a
+    proof older than due_days. Never-proven first, then oldest proof
+    first, so a budget starves nothing forever: whatever is deferred
+    tonight is the oldest, hence first, next time. The budget bounds
+    bytes fetched per run; the first due object always fits, so a
+    single oversize object cannot stall the queue."""
+    due: list[tuple[float, str, dict, int]] = []
+    unselected_proven = 0
+    for lkey, entry in sorted(inventory.items()):
+        chunks = store_chunks(entry)
+        size = sum(int(c.get("size", 0)) for c in chunks)
+        if any(c["key"] in prior_pending for c in chunks):
+            due.append((float("inf"), lkey, entry, size))
+            continue
+        age = proof_age_days(entry, mirrored, proven, now)
+        if age is None:
+            due.append((float("inf"), lkey, entry, size))
+        elif age > due_days:
+            due.append((age, lkey, entry, size))
+        else:
+            unselected_proven += 1
+    due.sort(key=lambda t: (-t[0], t[1]))
+    selected: dict[str, dict] = {}
+    spent = 0
+    deferred = 0
+    for age, lkey, entry, size in due:
+        if (budget_bytes is not None and selected
+                and spent + size > budget_bytes):
+            deferred += 1
+            continue
+        selected[lkey] = entry
+        spent += size
+    scope = {"due_days": due_days, "budget_bytes": budget_bytes,
+             "due": len(due), "selected": len(selected),
+             "selected_bytes": spent, "deferred": deferred,
+             "unselected_proven": unselected_proven}
+    return selected, scope
+
+
+def stale_proofs(inventory: dict[str, dict], mirrored: dict[str, dict],
+                 proven: dict[str, str], horizon_days: float,
+                 now: datetime) -> dict:
+    """Per-object proof health for the report: how many mirrored
+    objects have no green proof inside the ratified horizon, and the
+    oldest proof on the board. A windowed rehearsal that keeps running
+    green while objects quietly age past the horizon would otherwise
+    read as green; this is the line that says it is not."""
+    never: list[str] = []
+    stale: list[tuple[str, float]] = []
+    oldest: float = 0.0
+    for lkey, entry in sorted(inventory.items()):
+        if not any(c["key"] in mirrored for c in store_chunks(entry)):
+            continue                       # never-mirrored drift, named elsewhere
+        age = proof_age_days(entry, mirrored, proven, now)
+        if age is None:
+            never.append(lkey)
+        else:
+            oldest = max(oldest, age)
+            if age > horizon_days:
+                stale.append((lkey, round(age, 1)))
+    return {"horizon_days": horizon_days, "never_proven": never,
+            "stale": stale, "oldest_proof_days": round(oldest, 1)}
+
+
 def rehearse_cold(store, manifest: list[dict], inventory: dict[str, dict],
                   cold_records: list[dict], cold: dict,
-                  now: datetime) -> dict:
+                  now: datetime, due_days: float | None = None,
+                  budget_bytes: int | None = None) -> dict:
     """One invocation of the two-phase spine. Pure over its inputs
-    except the store calls; the caller appends the returned record."""
+    except the store calls; the caller appends the returned record.
+
+    due_days=None fetches every mirrored chunk (rev 2 behaviour).
+    With due_days set (cst-y0a6) only objects whose proof is older
+    than that, never proven, or pending are fetched, oldest first,
+    within budget_bytes; the never-mirrored check still covers the
+    whole inventory because it costs no egress."""
     prior_pending = pending_since(cold_records)
     mirrored = cold_inventory(manifest)
     mismatches: list[dict] = []
     pending: list[dict] = []
     resolved: list[str] = []
     never_mirrored: list[str] = []
+    proven: list[str] = []
     fetched = 0
 
+    for lkey, entry in sorted(inventory.items()):
+        for c in store_chunks(entry):
+            if c["key"] not in mirrored:
+                # absence is drift, not a fetch problem: the put
+                # never reached the cold home (or its event did
+                # not survive) — named separately from red
+                never_mirrored.append(c["key"])
+
+    scope = None
+    if due_days is None:
+        selected = inventory
+    else:
+        selected, scope = select_due(
+            inventory, mirrored, proven_at(cold_records, mirrored),
+            prior_pending, due_days, budget_bytes, now)
+
     try:
-        for lkey, entry in sorted(inventory.items()):
+        for lkey, entry in sorted(selected.items()):
             for c in store_chunks(entry):
                 key = c["key"]
                 if key not in mirrored:
-                    # absence is drift, not a fetch problem: the put
-                    # never reached the cold home (or its event did
-                    # not survive) — named separately from red
-                    never_mirrored.append(key)
                     continue
                 try:
                     part = store.get(key)
@@ -130,6 +267,8 @@ def rehearse_cold(store, manifest: list[dict], inventory: dict[str, dict],
                     mismatches.append({
                         "key": key, "problem": "digest",
                         "expected": c["sha256"], "actual": got})
+                else:
+                    proven.append(key)
                 if key in prior_pending:
                     resolved.append(key)
     except StoreUnreachable as e:
@@ -141,9 +280,12 @@ def rehearse_cold(store, manifest: list[dict], inventory: dict[str, dict],
                else "pending" if pending else "green")
     record = {"ts": now.isoformat(), "target": "cold",
               "outcome": outcome, "objects": len(inventory),
+              "checked": len(selected),
               "fetched": fetched, "mismatches": mismatches,
               "pending": pending, "resolved": resolved,
-              "never_mirrored": never_mirrored}
+              "never_mirrored": never_mirrored, "proven": proven}
+    if scope is not None:
+        record["scope"] = scope
     return record
 
 

@@ -64,6 +64,13 @@ def main(argv: list[str] | None = None) -> None:
     rp.add_argument("--cold", action="store_true",
                     help="rehearse the Archive cold target (two-phase: "
                          "pends what the archive is still retrieving)")
+    rp.add_argument("--windowed", action="store_true",
+                    help="with --cold: re-prove each object once per "
+                         "rehearsal_interval_days, oldest first, instead "
+                         "of re-fetching the whole cold set (cst-y0a6)")
+    rp.add_argument("--budget-mb", type=int, default=None,
+                    help="with --cold --windowed: cap bytes fetched this "
+                         "run; the oldest due object always fits")
     sub.add_parser("inventory")
     sub.add_parser("cold-backfill",
                    help="mirror into the cold home every object the "
@@ -142,8 +149,9 @@ def main(argv: list[str] | None = None) -> None:
         elif args.cmd == "report":
             out = manager.report()
         elif args.cmd == "rehearse":
-            out = (manager.rehearse_cold() if args.cold
-                   else manager.rehearse())
+            out = (manager.rehearse_cold(windowed=args.windowed,
+                                         budget_mb=args.budget_mb)
+                   if args.cold else manager.rehearse())
         elif args.cmd == "inventory":
             out = manager.inventory()
         elif args.cmd == "cold-backfill":
