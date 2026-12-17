@@ -28,6 +28,18 @@ DIR="$PULL_ROOT/$DAY"
 mkdir -p "$PULL_ROOT"
 log() { echo "$(date -u +%FT%TZ) $DAY $*" | tee -a "$LOG"; }
 
+# 0. drift preflight (cst-74xi): one MATCH/DRIFT/UNTRACKED/DIRTY line saying
+#    whether the venv this job runs is what the repo holds at HEAD. Reports
+#    only, never aborts. The tool lives in the town repo; absent, say so.
+PREFLIGHT="${PREFLIGHT:-$HOME/seats/star/tools/drift-preflight/drift-preflight.sh}"
+SILO_PKG="$(dirname "$(dirname "$SILO")")/lib/python3.11/site-packages/scutl_silo"
+if [ -x "$PREFLIGHT" ]; then
+  "$PREFLIGHT" --host dedi-2 --git-root "$(cd "$(dirname "$0")/../../.." && pwd)" --job silo-pull \
+    --deployed "$SILO_PKG" --repo recipes/durable-object-storage/silo/scutl_silo | tee -a "$LOG"
+else
+  echo "$(date -u +%FT%TZ) drift ERROR job=silo-pull host=dedi-2 deployed=- repo=- (preflight tool missing)" | tee -a "$LOG"
+fi
+
 rc=0
 if [ -f "$DIR/.silo-done" ]; then
   log "already put, nothing to pull (housekeeping still runs)"
